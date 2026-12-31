@@ -4,7 +4,7 @@ mod handlers;
 mod models;
 mod routes;
 
-use std::sync::{Arc, RwLock};
+use tokio::net::TcpListener;
 use tokio::signal;
 use tracing::{error, info};
 use tracing_subscriber::{fmt, EnvFilter};
@@ -14,24 +14,19 @@ use crate::routes::{create_router, AppState};
 
 #[tokio::main]
 async fn main() {
-    // Attempt configuration loading from environment definitions.
     let system_config = match AppConfig::load() {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!(
-                "Initialization halted. Configuration loading failed: {}",
-                err
-            );
+            eprintln!("Initialization halted. Configuration loading failed: {err}");
             std::process::exit(1);
         }
     };
 
-    // Initialize structured logging and diagnostic frameworks.
     let level_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         let trace_level = if system_config.environment == "development" {
-            "todo_api=debug,tower_http=debug,axum=info"
+            "todo_api=debug,axum=info"
         } else {
-            "todo_api=info,tower_http=info,axum=warn"
+            "todo_api=info,axum=warn"
         };
         EnvFilter::new(trace_level)
     });
@@ -43,39 +38,40 @@ async fn main() {
         system_config.environment
     );
 
-    // Initialize the shared application state.
-    let shared_state = AppState {
-        config: system_config.clone(),
-        db: Arc::new(RwLock::new(Vec::new())),
-    };
+    let application_router = create_router(AppState::new());
 
-    // Construct the primary application router.
-    let application_router = create_router(shared_state);
-
-    // Bind to the configured TCP socket.
-    let socket_address_str = format!(
-        "{}:{}",
-        system_config.server_host, system_config.server_port
-    );
-    let tcp_listener = match tokio::net::TcpListener::bind(&socket_address_str).await {
+    let tcp_listener = match TcpListener::bind((
+        system_config.server_host.as_str(),
+        system_config.server_port,
+    ))
+    .await
+    {
         Ok(listener) => listener,
         Err(err) => {
             error!(
-                "Failed to bind TCP listener on {}: {}",
-                socket_address_str, err
+                "Failed to bind TCP listener on {}:{}: {}",
+                system_config.server_host, system_config.server_port, err
             );
             std::process::exit(1);
         }
     };
 
-    info!("HTTP Server listening on http://{}", socket_address_str);
+    let bound_addr = tcp_listener
+        .local_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| {
+            format!(
+                "{}:{}",
+                system_config.server_host, system_config.server_port
+            )
+        });
+    info!("HTTP Server listening on http://{bound_addr}");
 
-    // Launch the server with graceful shutdown orchestration.
     if let Err(err) = axum::serve(tcp_listener, application_router)
         .with_graceful_shutdown(register_shutdown_signals())
         .await
     {
-        error!("Runtime error encountered: {}", err);
+        error!("Runtime error encountered: {err}");
     }
 }
 

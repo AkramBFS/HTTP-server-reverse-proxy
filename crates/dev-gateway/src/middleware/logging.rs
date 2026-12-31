@@ -1,114 +1,94 @@
-use axum::response::Response;
-use hyper::Request;
-use std::{
-    future::Future,
-    pin::Pin,
-    task::{Context, Poll},
-    time::Instant,
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use axum::{
+    body::Body,
+    http::{HeaderName, HeaderValue, Request},
+    middleware::Next,
+    response::Response,
 };
-use tower::{Layer, Service};
+use tracing::info;
 
-/// Tower layer that wraps services with request/response logging.
-#[derive(Clone)]
-pub struct LoggingLayer;
+pub const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
 
-impl<S> Layer<S> for LoggingLayer {
-    type Service = LoggingMiddleware<S>;
+static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-    fn layer(&self, inner: S) -> Self::Service {
-        LoggingMiddleware { inner }
-    }
-}
-
-/// Middleware service that records request start time and logs a single
-/// structured line to stdout upon response completion.
-#[derive(Clone)]
-pub struct LoggingMiddleware<S> {
-    inner: S,
-}
-
-impl<S, B> Service<Request<B>> for LoggingMiddleware<S>
-where
-    S: Service<Request<B>, Response = Response> + Clone + Send + 'static,
-    S::Future: Send + 'static,
-    S::Error: std::fmt::Display + 'static,
-    B: Send + 'static,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
+/// Outermost request middleware that attaches/propagates `X-Request-Id`
+/// and emits one structured `tracing::info!` line per completed request.
+pub async fn log_requests(mut req: Request<Body>, next: Next) -> Response {
+    let request_id = resolve_or_generate_request_id(req.headers());
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        req.headers_mut().insert(REQUEST_ID_HEADER, value);
     }
 
-    fn call(&mut self, req: Request<B>) -> Self::Future {
-        let method = req.method().clone();
-        let original_uri = req.uri().to_string();
-        let start = Instant::now();
+    let method = req.method().clone();
+    let original_uri = req.uri().to_string();
+    let start = Instant::now();
 
-        // Clone inner service per Tower best practices for async call.
-        let mut inner = self.inner.clone();
+    let mut response = next.run(req).await;
 
-        Box::pin(async move {
-            let result = inner.call(req).await;
-
-            let latency = start.elapsed();
-            let timestamp = chrono_now_utc();
-
-            match &result {
-                Ok(response) => {
-                    let status = response.status().as_u16();
-                    println!(
-                        "{} {} {} | STATUS: {} | LATENCY: {:.2?}",
-                        timestamp, method, original_uri, status, latency,
-                    );
-                }
-                Err(err) => {
-                    println!(
-                        "{} {} {} | ERROR: {} | LATENCY: {:.2?}",
-                        timestamp, method, original_uri, err, latency,
-                    );
-                }
-            }
-
-            result
-        })
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert(REQUEST_ID_HEADER, value);
     }
+
+    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    info!(
+        request_id = %request_id,
+        method = %method,
+        uri = %original_uri,
+        status = response.status().as_u16(),
+        latency_ms = format_args!("{latency_ms:.2}"),
+        "request"
+    );
+
+    response
 }
 
-/// Returns the current UTC timestamp in a compact ISO-8601 format without
-/// pulling in the `chrono` crate — uses `std::time::SystemTime` directly.
-fn chrono_now_utc() -> String {
-    use std::time::SystemTime;
+fn resolve_or_generate_request_id(headers: &axum::http::HeaderMap) -> String {
+    if let Some(existing) = headers
+        .get(&REQUEST_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && HeaderValue::from_str(v).is_ok())
+    {
+        return existing.to_string();
+    }
 
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
+    generate_request_id()
+}
 
-    let secs = now.as_secs();
+fn generate_request_id() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{millis:x}-{seq:x}")
+}
 
-    // Compute date/time components from unix timestamp.
-    let days = secs / 86400;
-    let time_of_day = secs % 86400;
-    let hours = time_of_day / 3600;
-    let minutes = (time_of_day % 3600) / 60;
-    let seconds = time_of_day % 60;
+#[cfg(test)]
+mod tests {
+    use axum::http::{HeaderMap, HeaderValue};
 
-    // Civil date from days since epoch (algorithm from Howard Hinnant).
-    let z = days as i64 + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
+    use super::{resolve_or_generate_request_id, REQUEST_ID_HEADER};
 
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        y, m, d, hours, minutes, seconds
-    )
+    #[test]
+    fn reuses_valid_incoming_request_id() {
+        let mut headers = HeaderMap::new();
+        headers.insert(REQUEST_ID_HEADER, HeaderValue::from_static("req-abc-123"));
+
+        assert_eq!(resolve_or_generate_request_id(&headers), "req-abc-123");
+    }
+
+    #[test]
+    fn generates_unique_id_when_missing_or_blank() {
+        let mut headers = HeaderMap::new();
+        headers.insert(REQUEST_ID_HEADER, HeaderValue::from_static("   "));
+
+        let first = resolve_or_generate_request_id(&headers);
+        let second = resolve_or_generate_request_id(&headers);
+
+        assert!(!first.is_empty());
+        assert_ne!(first, second);
+    }
 }

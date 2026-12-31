@@ -1,8 +1,7 @@
 pub mod health;
 
-use crate::errors::AppError;
-use crate::models::{CreateTodo, Todo, UpdateTodo};
-use crate::routes::AppState;
+use std::sync::atomic::Ordering;
+
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -10,12 +9,17 @@ use axum::{
     Json,
 };
 
+use crate::errors::AppError;
+use crate::models::{CreateTodo, Todo, UpdateTodo};
+use crate::routes::AppState;
+
 /// Creates a new task and inserts it into the thread-safe state repository.
 pub async fn create_todo(
     State(state): State<AppState>,
     Json(payload): Json<CreateTodo>,
 ) -> Result<impl IntoResponse, AppError> {
-    if payload.title.trim().is_empty() {
+    let title = payload.title.trim();
+    if title.is_empty() {
         return Err(AppError::BadRequest(
             "Task title must contain valid characters".to_string(),
         ));
@@ -25,10 +29,10 @@ pub async fn create_todo(
         AppError::InternalServerError("Database write lock acquisition poisoned".to_string())
     })?;
 
-    let next_id = database.iter().map(|item| item.id).max().unwrap_or(0) + 1;
+    let next_id = state.next_id.fetch_add(1, Ordering::Relaxed);
     let fresh_todo = Todo {
         id: next_id,
-        title: payload.title,
+        title: title.to_string(),
         completed: false,
     };
     database.push(fresh_todo.clone());
@@ -59,7 +63,7 @@ pub async fn get_todo(
         .iter()
         .find(|t| t.id == id)
         .cloned()
-        .ok_or_else(|| AppError::NotFound(format!("Todo record with ID {} not found", id)))?;
+        .ok_or_else(|| AppError::NotFound(format!("Todo record with ID {id} not found")))?;
 
     Ok(Json(item))
 }
@@ -77,15 +81,16 @@ pub async fn update_todo(
     let target_todo = database
         .iter_mut()
         .find(|t| t.id == id)
-        .ok_or_else(|| AppError::NotFound(format!("Todo record with ID {} not found", id)))?;
+        .ok_or_else(|| AppError::NotFound(format!("Todo record with ID {id} not found")))?;
 
-    if let Some(ref title) = payload.title {
-        if title.trim().is_empty() {
+    if let Some(ref raw_title) = payload.title {
+        let trimmed = raw_title.trim();
+        if trimmed.is_empty() {
             return Err(AppError::BadRequest(
                 "Updated title must not be empty".to_string(),
             ));
         }
-        target_todo.title = title.clone();
+        target_todo.title = trimmed.to_string();
     }
 
     if let Some(completed) = payload.completed {
@@ -107,7 +112,7 @@ pub async fn delete_todo(
     let position = database
         .iter()
         .position(|t| t.id == id)
-        .ok_or_else(|| AppError::NotFound(format!("Todo record with ID {} not found", id)))?;
+        .ok_or_else(|| AppError::NotFound(format!("Todo record with ID {id} not found")))?;
 
     database.remove(position);
 

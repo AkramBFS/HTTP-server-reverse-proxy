@@ -10,7 +10,6 @@ use std::fmt;
 pub enum GatewayError {
     BadGateway(String),
     GatewayTimeout(String),
-    #[allow(dead_code)]
     PayloadTooLarge(String),
     InternalServerError(String),
 }

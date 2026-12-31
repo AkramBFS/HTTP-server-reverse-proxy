@@ -14,7 +14,7 @@ fn route_matches(path: &str, prefix: &str) -> bool {
         return path.starts_with('/');
     }
 
-    path == prefix || path.starts_with(&format!("{}/", prefix))
+    path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
 /// Rewrites the path by stripping a matched route prefix when configured.
@@ -25,11 +25,38 @@ pub fn rewrite_path<'a>(path: &'a str, prefix: &str, strip: bool) -> &'a str {
 
     if path == prefix {
         ""
-    } else if path.starts_with(&format!("{}/", prefix)) {
+    } else if path.starts_with(&format!("{prefix}/")) {
         &path[prefix.len()..]
     } else {
         path
     }
+}
+
+/// Builds a valid upstream `hyper::Uri` from a normalized target base URL,
+/// rewritten path, and optional query string.
+pub fn build_upstream_uri(
+    target: &str,
+    rewritten_path: &str,
+    query: Option<&str>,
+) -> Result<hyper::Uri, String> {
+    let target_has_path = target
+        .split_once("://")
+        .map(|(_, rest)| rest.contains('/'))
+        .unwrap_or(false);
+
+    let path_part = if rewritten_path.is_empty() && !target_has_path {
+        "/"
+    } else {
+        rewritten_path
+    };
+
+    let raw = match query {
+        Some(q) if !q.is_empty() => format!("{target}{path_part}?{q}"),
+        _ => format!("{target}{path_part}"),
+    };
+
+    raw.parse::<hyper::Uri>()
+        .map_err(|e| format!("Failed to parse upstream URI '{raw}': {e}"))
 }
 
 #[cfg(test)]
@@ -43,11 +70,13 @@ mod tests {
                 path: "/api".to_string(),
                 target: "http://127.0.0.1:8000".to_string(),
                 strip_prefix: true,
+                preserve_host: true,
             },
             RouteConfig {
                 path: "/".to_string(),
                 target: "http://127.0.0.1:3000".to_string(),
                 strip_prefix: false,
+                preserve_host: true,
             },
         ];
 
@@ -79,11 +108,13 @@ mod tests {
                 path: "/api".to_string(),
                 target: "http://127.0.0.1:8000".to_string(),
                 strip_prefix: true,
+                preserve_host: true,
             },
             RouteConfig {
                 path: "/api/admin".to_string(),
                 target: "http://127.0.0.1:9000".to_string(),
                 strip_prefix: true,
+                preserve_host: true,
             },
         ];
 
@@ -107,5 +138,33 @@ mod tests {
         );
         assert_eq!(rewrite_path("/api", prefix, false), "/api");
         assert_eq!(rewrite_path("/api/v1/todos", "/", true), "/api/v1/todos");
+    }
+
+    #[test]
+    fn test_build_upstream_uri() {
+        assert_eq!(
+            build_upstream_uri("http://127.0.0.1:8000", "", None)
+                .unwrap()
+                .to_string(),
+            "http://127.0.0.1:8000/"
+        );
+        assert_eq!(
+            build_upstream_uri("http://127.0.0.1:8000", "", Some("a=1"))
+                .unwrap()
+                .to_string(),
+            "http://127.0.0.1:8000/?a=1"
+        );
+        assert_eq!(
+            build_upstream_uri("http://127.0.0.1:8000/v1", "", Some("a=1"))
+                .unwrap()
+                .to_string(),
+            "http://127.0.0.1:8000/v1?a=1"
+        );
+        assert_eq!(
+            build_upstream_uri("http://127.0.0.1:8000/v1", "/todos", Some("done=true"))
+                .unwrap()
+                .to_string(),
+            "http://127.0.0.1:8000/v1/todos?done=true"
+        );
     }
 }
